@@ -1,27 +1,4 @@
 #!/usr/bin/env python3
-"""Step 4 V2: Calculate Background Consistency metrics (MSE, PSNR, SSIM) - OCR-based approach.
-
-This V2 script evaluates background consistency using a pure OCR-based approach
-instead of GPT matching. Key differences from V1:
-
-1. OCR-based text detection: Uses PaddleOCR to detect ALL text regions in both
-   original and edited images, rather than using GPT to match specific target text.
-
-2. Comprehensive text masking: Masks ALL detected text regions (not just the target
-   edit region), ensuring background metrics are calculated only on true background.
-
-3. Extract type handling: Uses a fixed value of 0.5 for extract type edits,
-   which cannot be evaluated for background consistency.
-
-Metrics:
-- MSE: Mean Squared Error (0-65025 for 8-bit images)
-- PSNR: Peak Signal-to-Noise Ratio (0-100, capped at 100)
-- SSIM: Structural Similarity Index (0-1)
-
-Usage:
-    python step4_cal_bg_score_v2.py --input step2_replace.jsonl --edited-dir output/seedream4p0/replace --output results/bg_score_v2.json --details results/bg_score_v2_details.jsonl
-    python step4_cal_bg_score_v2.py --input step2.jsonl --edited-dir output/images --output results/bg_v2.json --details results/bg_v2_details.jsonl --visualize --vis-dir vis/bg_v2
-"""
 
 import os
 import sys
@@ -261,14 +238,6 @@ def resolve_original_image_path(image_path: str, input_path: str, original_dir: 
     return None
 
 
-# =============================================================================
-# Fixed Values for Extract Type
-# =============================================================================
-EXTRACT_FIXED_MSE = 1.0
-EXTRACT_FIXED_PSNR = 1.0
-EXTRACT_FIXED_SSIM = 1.0
-
-
 def get_existing_progress(details_path: str) -> set:
     """Load already processed filenames from details JSONL file."""
     processed = set()
@@ -299,11 +268,11 @@ def evaluate_one(
     vis_dir: Optional[str] = None
 ) -> Optional[Dict[str, Any]]:
     """
-    Evaluate a single entry for background consistency using V2 logic (OCR-based).
+    Evaluate a single entry for background preservation using V2 logic (OCR-based).
     
     Args:
-        entry: Flat Step2 entry
-        input_path: Step2 JSONL path
+        entry: Flat instruction entry
+        input_path: instruction JSONL path
         edited_img_dir: Directory containing edited images
         original_dir: Optional fallback directory for original images
         ocr_engine: PaddleOCR instance
@@ -333,17 +302,6 @@ def evaluate_one(
             return None
         if not os.path.exists(edited_path):
             return None
-
-        # For extract type: return fixed values
-        if edit_type == 'extract':
-            result = {
-                'filename': filename,
-                'edit_type': edit_type,
-                'mse': EXTRACT_FIXED_MSE,
-                'psnr': EXTRACT_FIXED_PSNR,
-                'ssim': EXTRACT_FIXED_SSIM,
-            }
-            return result
 
         # Load images
         img_orig = cv2.imread(original_path)
@@ -377,7 +335,7 @@ def evaluate_one(
         # Save visualization if requested
         if visualize and vis_dir:
             os.makedirs(vis_dir, exist_ok=True)
-            vis_name = f"{os.path.splitext(filename)[0]}_bg_vis.jpg"
+            vis_name = f"{os.path.splitext(filename)[0]}_bp_vis.jpg"
             save_path = os.path.join(vis_dir, vis_name)
             visualize_and_save(img_orig, img_edit, mask_ignore, metrics, save_path)
         
@@ -402,15 +360,15 @@ def evaluate_one(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Calculate Background Consistency metrics (MSE, PSNR, SSIM) using OCR-based approach (V2)",
+        description="Calculate Background Preservation metrics (MSE, PSNR, SSIM) using OCR-based approach",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
   # Basic usage
-  python step4_cal_bg_score_v2.py --input step2_replace.jsonl --edited-dir output/seedream4p0/replace --output results/bg_score_v2.json --details results/bg_score_v2_details.jsonl
+  python cal_bp.py --input replace.jsonl --edited-dir output/seedream4p0/replace --output results/bp.json --details results/bp_details.jsonl
   
   # With visualization
-  python step4_cal_bg_score_v2.py --input step2.jsonl --edited-dir output/images --output results/bg_v2.json --details results/bg_v2_details.jsonl --visualize --vis-dir vis/bg_v2
+  python cal_bp.py --input instructions.jsonl --edited-dir output/images --output results/bp.json --details results/bp_details.jsonl --visualize --vis-dir vis/bp
         """
     )
     
@@ -418,7 +376,7 @@ Examples:
     parser.add_argument(
         "--input",
         required=True,
-        help="Input JSONL file from Step2"
+        help="Input instruction JSONL file"
     )
     parser.add_argument(
         "--edited-dir",
@@ -450,13 +408,13 @@ Examples:
     parser.add_argument(
         "--vis-dir",
         type=str,
-        default="vis/bg_score_v2",
-        help="Directory for visualization output (default: vis/bg_score_v2)"
+        default="vis/bp",
+        help="Directory for visualization output (default: vis/bp)"
     )
     
     args = parser.parse_args()
     
-    print(f"Background Consistency Metric Calculator (V2 - OCR-based)")
+    print(f"Background Preservation Metric Calculator")
     print(f"Input: {args.input}")
     print(f"Edited Dir: {args.edited_dir}")
     print(f"Output: {args.output}")
@@ -489,7 +447,7 @@ Examples:
     processed_filenames = get_existing_progress(args.details)
     
     # Load input data
-    from core import load_jsonl_lines
+    from metrics.utils import load_jsonl_lines
     all_entries = load_jsonl_lines(args.input)
     print(f"\nLoaded {len(all_entries)} entries from {args.input}")
     
@@ -509,7 +467,7 @@ Examples:
         # Still calculate aggregate stats from existing details file
     else:
         # Ensure output directories exist
-        from core import ensure_dir
+        from metrics.utils import ensure_dir
         ensure_dir(os.path.dirname(args.output))
         ensure_dir(os.path.dirname(args.details))
         
@@ -596,6 +554,7 @@ Examples:
     
     # Build final output
     output_data = {
+        'average_bp_score': round(total_ssim / n_total, 4),
         'avg_mse': round(total_mse / n_total, 4),
         'avg_psnr': round(total_psnr / n_total, 3),
         'avg_ssim': round(total_ssim / n_total, 4),
@@ -609,7 +568,7 @@ Examples:
     
     # Print formatted console summary
     print(f"\n{'='*60}")
-    print(f"Background Consistency Results (V2 - OCR-based)")
+    print(f"Background Preservation Results")
     print(f"{'='*60}")
     print(f"Overall Statistics:")
     print(f"  Total samples: {n_total}")

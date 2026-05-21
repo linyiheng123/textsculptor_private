@@ -2,21 +2,31 @@
 
 [![arXiv](https://img.shields.io/badge/arXiv-2605.21090-b31b1b.svg)](https://arxiv.org/abs/2605.21090)
 [![Dataset](https://img.shields.io/badge/Dataset-TextSculpt--Data-yellow.svg)](https://huggingface.co/datasets/dafbgd/TextSculpt-Data)
+[![Benchmark](https://img.shields.io/badge/Benchmark-TextSculpt--Bench-blue.svg)](https://huggingface.co/datasets/dafbgd/TextSculpt-Bench)
 
 
 
 ## TODO
 
 - [x] Release [TextSculpt-Data](https://huggingface.co/datasets/dafbgd/TextSculpt-Data).
-- [ ] Release TextSculpt-Bench.
+- [x] Release [TextSculpt-Bench](https://huggingface.co/datasets/dafbgd/TextSculpt-Bench).
 - [x] Release evaluation scripts.
+
+## Installation
+
+The evaluation scripts require Python 3.10+ and `uv`. For CUDA 12.6:
+
+```bash
+uv pip install torch==2.6.0 torchvision==0.21.0 torchaudio==2.6.0 \
+  --index-url https://download.pytorch.org/whl/cu126
+uv pip install paddlepaddle-gpu==3.2.0 \
+  -i https://www.paddlepaddle.org.cn/packages/stable/cu126/
+uv pip install -r requirements.txt
+```
 
 ## TextSculpt-Bench Format
 
-TextSculpt-Bench provides edit instructions and original images. This repository does
-not include model-specific image generation code. To evaluate a model, generate edited
-images with your own pipeline and save them with the required filenames and directory
-layout below.
+To evaluate a model, generate edited images with your own pipeline and save them with the required filenames and directory layout below.
 
 ### Benchmark Inputs
 
@@ -24,10 +34,10 @@ Instruction files are JSONL files under `benchmark/instructions/`:
 
 ```text
 benchmark/instructions/
-  step2_add.jsonl
-  step2_remove.jsonl
-  step2_replace.jsonl
-  step2_hybrid.jsonl
+  add.jsonl
+  remove.jsonl
+  replace.jsonl
+  hybrid.jsonl
 ```
 
 Each line is one edit task:
@@ -51,11 +61,7 @@ Required fields:
 - `image_path`: path to the source image, relative to the repository root unless absolute.
 - `instruction`: natural-language edit instruction.
 - `type`: edit type, one of `add`, `remove`, `replace`, `hybrid`.
-- `expected_edit_word_count`: expected number of edited words for text-accuracy scoring.
-
-Target fields such as `replace_targets`, `add_targets`, and `remove_targets` provide
-structured edit metadata for analysis. The evaluator primarily requires the fields
-listed above.
+- `expected_edit_word_count`: expected number of edited words for TA scoring.
 
 ### Expected Generated Image Structure
 
@@ -80,14 +86,25 @@ record. For example, the output for the sample above should be:
 benchmark/generated/<model_name>/add/img_00008.png
 ```
 
-Run evaluation commands from the repository root so `image_path` values resolve
-correctly. Generated images should preserve the original image size when possible; the
-background metric resizes mismatched generated images to the original size before
-scoring.
 
 ## Evaluation
 
-Run VQA and background-consistency evaluation for each edit type:
+Set the evaluation model configuration through environment variables before running
+TA/VQ:
+
+```bash
+export TEXTSCULPTOR_EVAL_MODEL=gpt-5.2
+export AZURE_OPENAI_ENDPOINT=https://your-azure-openai-endpoint
+export AZURE_OPENAI_API_VERSION=2024-02-01
+export AZURE_OPENAI_MODEL=your-deployment-name
+export AZURE_OPENAI_API_KEYS=key1,key2
+```
+
+Model-specific variables are also supported. For `TEXTSCULPTOR_EVAL_MODEL=gpt-5.2`,
+use `TEXTSCULPTOR_GPT_5_2_AZURE_ENDPOINT`, `TEXTSCULPTOR_GPT_5_2_API_VERSION`,
+`TEXTSCULPTOR_GPT_5_2_MODEL_NAME`, and `TEXTSCULPTOR_GPT_5_2_API_KEYS`.
+
+Run TA/VQ and background-preservation evaluation for each edit type:
 
 ```bash
 model=your_model_name
@@ -96,17 +113,17 @@ edit_types=(add remove replace hybrid)
 for edit_type in "${edit_types[@]}"; do
   mkdir -p benchmark/evaluations/${model}/${edit_type}
 
-  python step4_cal_vqa_v2.py \
-    --input benchmark/instructions/step2_${edit_type}.jsonl \
+  python cal_ta_vq.py \
+    --input benchmark/instructions/${edit_type}.jsonl \
     --edited-dir benchmark/generated/${model}/${edit_type} \
-    --output benchmark/evaluations/${model}/${edit_type}/vqa_v2.json \
-    --details benchmark/evaluations/${model}/${edit_type}/vqa_v2_details.jsonl
+    --output benchmark/evaluations/${model}/${edit_type}/ta_vq.json \
+    --details benchmark/evaluations/${model}/${edit_type}/ta_vq_details.jsonl
 
-  python step4_cal_bg_score_v2.py \
-    --input benchmark/instructions/step2_${edit_type}.jsonl \
+  python cal_bp.py \
+    --input benchmark/instructions/${edit_type}.jsonl \
     --edited-dir benchmark/generated/${model}/${edit_type} \
-    --output benchmark/evaluations/${model}/${edit_type}/bg_score_v2.json \
-    --details benchmark/evaluations/${model}/${edit_type}/bg_score_v2_details.jsonl
+    --output benchmark/evaluations/${model}/${edit_type}/bp.json \
+    --details benchmark/evaluations/${model}/${edit_type}/bp_details.jsonl
 done
 ```
 
@@ -115,10 +132,10 @@ Expected evaluation output structure:
 ```text
 benchmark/evaluations/<model_name>/
   add/
-    vqa_v2.json
-    vqa_v2_details.jsonl
-    bg_score_v2.json
-    bg_score_v2_details.jsonl
+    ta_vq.json
+    ta_vq_details.jsonl
+    bp.json
+    bp_details.jsonl
   remove/
     ...
   replace/
@@ -127,22 +144,22 @@ benchmark/evaluations/<model_name>/
     ...
 ```
 
-The VQA summary file contains aggregate text accuracy and visual quality scores. The
-background summary file contains aggregate MSE, PSNR, and SSIM values; SSIM is used as
-the background-preservation score by the overall scorer.
+The TA/VQ summary file contains aggregate text accuracy and visual quality scores. The
+BP summary file contains aggregate MSE, PSNR, and SSIM values; SSIM is used as
+the BP score by the overall scorer.
 
 After all per-type evaluations finish, summarize model scores:
 
 ```bash
-python step4_get_overall_score.py \
+python get_overall_score.py \
   --eval-root benchmark/evaluations \
   --instruction-dir benchmark/instructions \
   --output-txt results/model_summary.txt
 ```
 
-The overall scorer expects complete `vqa_v2_details.jsonl` and
-`bg_score_v2_details.jsonl` files for all four edit types. The final score is the
-average of text accuracy, visual quality, and background preservation.
+The overall scorer expects complete `ta_vq_details.jsonl` and
+`bp_details.jsonl` files for all four edit types. The final score is the
+average of text accuracy, visual quality, and BP.
 
 ## Citation
 

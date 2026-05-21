@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Step 4 V2: Calculate VQA scores for edited images (whole-image text alignment)."""
+"""Step 4: Calculate TA/VQ scores for edited images."""
 
 import argparse
 import json
@@ -15,7 +15,7 @@ from tqdm import tqdm
 
 @dataclass
 class SimpleEditData:
-    """Minimal edit payload needed by the VQA v2 metric."""
+    """Minimal edit payload needed by the TA/VQ metric."""
 
     edit_type: str
     instruction: str
@@ -265,9 +265,9 @@ def aggregate_results(results: list[dict[str, object]]) -> dict[str, object]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Calculate VQA v2 scores for edited images (whole-image text alignment)",
+        description="Calculate TA/VQ scores for edited images (whole-image text alignment)",
     )
-    parser.add_argument("--input", required=True, help="Path to flat Step2 JSONL input")
+    parser.add_argument("--input", required=True, help="Path to flat instruction JSONL input")
     parser.add_argument("--edited-dir", required=True, help="Directory containing model-generated edited images")
     parser.add_argument("--output", required=True, help="Path to output summary JSON")
     parser.add_argument("--details", required=True, help="Path to detailed JSONL (resume support)")
@@ -350,18 +350,16 @@ def main() -> None:
         print(f"Error: Failed to read input file {input_path}: {exc}")
         sys.exit(1)
 
-    # # debug
-    # jobs = jobs[:5] + jobs[-5:]
 
     print(f"New tasks to process: {len(jobs)}")
 
     try:
-        from metrics.vqa_v2 import VQAScoreMetricV2
+        from metrics.ta_vq import TAVQMetric
     except ImportError as exc:
-        print(f"Error: Unable to import VQAScoreMetricV2: {exc}")
+        print(f"Error: Unable to import TAVQMetric: {exc}")
         sys.exit(1)
 
-    metric = VQAScoreMetricV2(max_workers=max_workers)
+    metric = TAVQMetric(max_workers=max_workers)
 
     write_lock = threading.Lock()
     if jobs:
@@ -382,7 +380,7 @@ def main() -> None:
                 for future in tqdm(
                     as_completed(future_to_job),
                     total=len(jobs),
-                    desc="Evaluating VQA V2",
+                    desc="Evaluating TA/VQ",
                 ):
                     result = future.result()
                     if result is None:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize evaluation results across models and edit types."""
+"""Summarize TextSculpt-Bench evaluation results across models and edit types."""
 
 import argparse
 import json
@@ -7,7 +7,7 @@ import os
 import sys
 from typing import Any, Optional
 
-from core import ensure_dir, load_jsonl_lines
+from metrics.utils import ensure_dir, load_jsonl_lines
 
 
 EDIT_TYPE_ORDER = ["add", "remove", "replace", "hybrid"]
@@ -39,7 +39,7 @@ def count_existing_records(details_path: str, total_samples: Optional[int]) -> O
 def load_instruction_counts(instruction_dir: str) -> dict[str, int]:
     counts: dict[str, int] = {}
     for edit_type in EDIT_TYPE_ORDER:
-        path = os.path.join(instruction_dir, f"step2_{edit_type}.jsonl")
+        path = os.path.join(instruction_dir, f"{edit_type}.jsonl")
         if not os.path.exists(path):
             raise ValueError(f"Missing instruction file for {edit_type}: {path}")
         counts[edit_type] = len(load_jsonl_lines(path))
@@ -48,6 +48,8 @@ def load_instruction_counts(instruction_dir: str) -> dict[str, int]:
 
 def discover_models(eval_root: str) -> list[str]:
     models: list[str] = []
+    if not os.path.isdir(eval_root):
+        return models
     for name in sorted(os.listdir(eval_root)):
         full_path = os.path.join(eval_root, name)
         if os.path.isdir(full_path):
@@ -55,97 +57,8 @@ def discover_models(eval_root: str) -> list[str]:
     return models
 
 
-def compute_overall(text_accuracy: float, visual_quality: float, bg_preservation: float) -> float:
-    return (text_accuracy + visual_quality + bg_preservation) / 3.0
-
-
-def load_bg_average(run_dir: str, bg_json: Optional[dict[str, Any]]) -> Optional[float]:
-    bg_preservation = as_float(bg_json.get("average_bg_consistency_score") if bg_json else None)
-    if bg_preservation is not None:
-        return bg_preservation
-
-    details_path = os.path.join(run_dir, "bg_score_v2_details.jsonl")
-    if not os.path.exists(details_path):
-        return None
-
-    bg_records = load_jsonl_lines(details_path)
-    ssim_values = [as_float(record.get("ssim")) for record in bg_records if isinstance(record, dict)]
-    valid_ssim_values = [value for value in ssim_values if value is not None]
-    if not valid_ssim_values:
-        return None
-    return sum(valid_ssim_values) / len(valid_ssim_values)
-
-
-def load_edit_type_summary(run_dir: str, expected_count: int) -> dict[str, Any]:
-    vqa_json = load_json_file(os.path.join(run_dir, "vqa_v2.json"))
-    bg_json = load_json_file(os.path.join(run_dir, "bg_score_v2.json"))
-
-    vqa_total_samples = None
-    if vqa_json and isinstance(vqa_json.get("total_samples"), int):
-        vqa_total_samples = int(vqa_json["total_samples"])
-
-    bg_total_samples = None
-    if bg_json and isinstance(bg_json.get("total_samples"), int):
-        bg_total_samples = int(bg_json["total_samples"])
-
-    vqa_count = count_existing_records(os.path.join(run_dir, "vqa_v2_details.jsonl"), vqa_total_samples)
-    bg_count = count_existing_records(os.path.join(run_dir, "bg_score_v2_details.jsonl"), bg_total_samples)
-
-    vqa_complete = vqa_count == expected_count
-    bg_complete = bg_count == expected_count
-    complete = vqa_complete and bg_complete
-
-    if not complete:
-        return {
-            "expected_count": expected_count,
-            "vqa_count": vqa_count,
-            "bg_count": bg_count,
-            "vqa_complete": vqa_complete,
-            "bg_complete": bg_complete,
-            "complete": False,
-            "text_accuracy": None,
-            "visual_quality": None,
-            "bg_preservation": None,
-            "overall": None,
-        }
-
-    text_accuracy = as_float(vqa_json.get("average_text_accuracy_score") if vqa_json else None)
-    visual_quality = as_float(vqa_json.get("average_visual_quality_score") if vqa_json else None)
-    bg_preservation = load_bg_average(run_dir, bg_json)
-
-    if text_accuracy is None or visual_quality is None or bg_preservation is None:
-        return {
-            "expected_count": expected_count,
-            "vqa_count": vqa_count,
-            "bg_count": bg_count,
-            "vqa_complete": vqa_complete,
-            "bg_complete": bg_complete,
-            "complete": False,
-            "text_accuracy": None,
-            "visual_quality": None,
-            "bg_preservation": None,
-            "overall": None,
-        }
-
-    return {
-        "expected_count": expected_count,
-        "vqa_count": vqa_count,
-        "bg_count": bg_count,
-        "vqa_complete": vqa_complete,
-        "bg_complete": bg_complete,
-        "complete": True,
-        "text_accuracy": text_accuracy,
-        "visual_quality": visual_quality,
-        "bg_preservation": bg_preservation,
-        "overall": compute_overall(text_accuracy, visual_quality, bg_preservation),
-    }
-
-
-def average_metric(values: list[Optional[float]]) -> Optional[float]:
-    valid_values = [value for value in values if value is not None]
-    if not valid_values:
-        return None
-    return sum(valid_values) / len(valid_values)
+def compute_overall(text_accuracy: float, visual_quality: float, bp_preservation: float) -> float:
+    return (text_accuracy + visual_quality + bp_preservation) / 3.0
 
 
 def weighted_average_metric(values_with_weights: list[tuple[Optional[float], int]]) -> Optional[float]:
@@ -161,6 +74,74 @@ def weighted_average_metric(values_with_weights: list[tuple[Optional[float], int
     return weighted_sum / total_weight
 
 
+def load_bp_average(run_dir: str, bp_json: Optional[dict[str, Any]]) -> Optional[float]:
+    bp_score = as_float(bp_json.get("average_bp_score") if bp_json else None)
+    if bp_score is not None:
+        return bp_score
+
+    details_path = os.path.join(run_dir, "bp_details.jsonl")
+    if not os.path.exists(details_path):
+        return None
+
+    records = load_jsonl_lines(details_path)
+    ssim_values = [as_float(record.get("ssim")) for record in records if isinstance(record, dict)]
+    valid_values = [value for value in ssim_values if value is not None]
+    if not valid_values:
+        return None
+    return sum(valid_values) / len(valid_values)
+
+
+def load_edit_type_summary(run_dir: str, expected_count: int) -> dict[str, Any]:
+    ta_vq_json = load_json_file(os.path.join(run_dir, "ta_vq.json"))
+    bp_json = load_json_file(os.path.join(run_dir, "bp.json"))
+
+    ta_vq_total_samples = None
+    if ta_vq_json and isinstance(ta_vq_json.get("total_samples"), int):
+        ta_vq_total_samples = int(ta_vq_json["total_samples"])
+
+    bp_total_samples = None
+    if bp_json and isinstance(bp_json.get("total_samples"), int):
+        bp_total_samples = int(bp_json["total_samples"])
+
+    ta_vq_count = count_existing_records(os.path.join(run_dir, "ta_vq_details.jsonl"), ta_vq_total_samples)
+    bp_count = count_existing_records(os.path.join(run_dir, "bp_details.jsonl"), bp_total_samples)
+
+    ta_vq_complete = ta_vq_count == expected_count
+    bp_complete = bp_count == expected_count
+    complete = ta_vq_complete and bp_complete
+
+    result = {
+        "expected_count": expected_count,
+        "ta_vq_count": ta_vq_count,
+        "bp_count": bp_count,
+        "ta_vq_complete": ta_vq_complete,
+        "bp_complete": bp_complete,
+        "complete": complete,
+        "text_accuracy": None,
+        "visual_quality": None,
+        "bp_preservation": None,
+        "overall": None,
+    }
+    if not complete:
+        return result
+
+    text_accuracy = as_float(ta_vq_json.get("average_text_accuracy_score") if ta_vq_json else None)
+    visual_quality = as_float(ta_vq_json.get("average_visual_quality_score") if ta_vq_json else None)
+    bp_preservation = load_bp_average(run_dir, bp_json)
+    if text_accuracy is None or visual_quality is None or bp_preservation is None:
+        return result
+
+    result.update(
+        {
+            "text_accuracy": text_accuracy,
+            "visual_quality": visual_quality,
+            "bp_preservation": bp_preservation,
+            "overall": compute_overall(text_accuracy, visual_quality, bp_preservation),
+        }
+    )
+    return result
+
+
 def build_model_summary(model: str, eval_root: str, instruction_counts: dict[str, int]) -> dict[str, Any]:
     per_type: dict[str, dict[str, Any]] = {}
     for edit_type in EDIT_TYPE_ORDER:
@@ -173,26 +154,27 @@ def build_model_summary(model: str, eval_root: str, instruction_counts: dict[str
     overall_visual_quality = weighted_average_metric(
         [(per_type[edit_type]["visual_quality"], instruction_counts[edit_type]) for edit_type in EDIT_TYPE_ORDER]
     )
-    overall_bg_preservation = weighted_average_metric(
-        [(per_type[edit_type]["bg_preservation"], instruction_counts[edit_type]) for edit_type in EDIT_TYPE_ORDER]
+    overall_bp_preservation = weighted_average_metric(
+        [(per_type[edit_type]["bp_preservation"], instruction_counts[edit_type]) for edit_type in EDIT_TYPE_ORDER]
     )
-    overall_overall = None
+    overall_score = None
     if (
         overall_text_accuracy is not None
         and overall_visual_quality is not None
-        and overall_bg_preservation is not None
+        and overall_bp_preservation is not None
     ):
-        overall_overall = (
-            overall_text_accuracy + overall_visual_quality + overall_bg_preservation
-        ) / 3.0
+        overall_score = compute_overall(overall_text_accuracy, overall_visual_quality, overall_bp_preservation)
 
-    overall = {
-        "text_accuracy": overall_text_accuracy,
-        "visual_quality": overall_visual_quality,
-        "bg_preservation": overall_bg_preservation,
-        "overall": overall_overall,
+    return {
+        "model": model,
+        "per_type": per_type,
+        "overall": {
+            "text_accuracy": overall_text_accuracy,
+            "visual_quality": overall_visual_quality,
+            "bp_preservation": overall_bp_preservation,
+            "overall": overall_score,
+        },
     }
-    return {"model": model, "per_type": per_type, "overall": overall}
 
 
 def format_value(value: Any) -> str:
@@ -202,8 +184,8 @@ def format_value(value: Any) -> str:
         return "true" if value else "false"
     if isinstance(value, int):
         return str(value)
-    if isinstance(value, (int, float)):
-        return f"{float(value):.4f}"
+    if isinstance(value, float):
+        return f"{value:.4f}"
     return str(value)
 
 
@@ -233,10 +215,10 @@ def build_completeness_rows(model_summaries: list[dict[str, Any]]) -> list[list[
                     model,
                     edit_type,
                     format_value(info["expected_count"]),
-                    format_value(info["vqa_count"]),
-                    format_value(info["bg_count"]),
-                    format_value(info["vqa_complete"]),
-                    format_value(info["bg_complete"]),
+                    format_value(info["ta_vq_count"]),
+                    format_value(info["bp_count"]),
+                    format_value(info["ta_vq_complete"]),
+                    format_value(info["bp_complete"]),
                     format_value(info["complete"]),
                 ]
             )
@@ -247,14 +229,7 @@ def build_summary_rows(model_summaries: list[dict[str, Any]]) -> tuple[list[str]
     headers = ["Model"]
     for edit_type in EDIT_TYPE_ORDER + ["overall"]:
         prefix = edit_type.capitalize()
-        headers.extend(
-            [
-                f"{prefix} TA",
-                f"{prefix} VQ",
-                f"{prefix} BG",
-                f"{prefix} Overall",
-            ]
-        )
+        headers.extend([f"{prefix} TA", f"{prefix} VQ", f"{prefix} BP", f"{prefix} Overall"])
 
     rows: list[list[str]] = []
     for summary in model_summaries:
@@ -265,7 +240,7 @@ def build_summary_rows(model_summaries: list[dict[str, Any]]) -> tuple[list[str]
                 [
                     format_value(info["text_accuracy"]),
                     format_value(info["visual_quality"]),
-                    format_value(info["bg_preservation"]),
+                    format_value(info["bp_preservation"]),
                     format_value(info["overall"]),
                 ]
             )
@@ -275,7 +250,7 @@ def build_summary_rows(model_summaries: list[dict[str, Any]]) -> tuple[list[str]
             [
                 format_value(overall["text_accuracy"]),
                 format_value(overall["visual_quality"]),
-                format_value(overall["bg_preservation"]),
+                format_value(overall["bp_preservation"]),
                 format_value(overall["overall"]),
             ]
         )
@@ -292,28 +267,19 @@ def build_report(model_summaries: list[dict[str, Any]], eval_root: str, instruct
         "",
     ]
 
-    completeness_headers = ["Model", "Type", "Expected", "VQA", "BG", "VQA Complete", "BG Complete", "Complete"]
-    completeness_rows = build_completeness_rows(model_summaries)
+    completeness_headers = ["Model", "Type", "Expected", "TA/VQ", "BP", "TA/VQ Complete", "BP Complete", "Complete"]
     summary_headers, summary_rows = build_summary_rows(model_summaries)
 
     lines.append("[Completeness]")
-    lines.append(make_table(completeness_headers, completeness_rows))
+    lines.append(make_table(completeness_headers, build_completeness_rows(model_summaries)))
     lines.append("")
     lines.append("[Summary]")
     lines.append(make_table(summary_headers, summary_rows))
-
     return "\n".join(lines) + "\n"
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Summarize model evaluation results across edit types",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  python3 step4_merge_scores_v2.py --eval-root benchmark/evaluations
-        """,
-    )
+    parser = argparse.ArgumentParser(description="Summarize model evaluation results across edit types")
     parser.add_argument(
         "--eval-root",
         default="benchmark/evaluations",
@@ -322,7 +288,7 @@ Examples:
     parser.add_argument(
         "--instruction-dir",
         default="benchmark/instructions",
-        help="Directory containing step2_{edit_type}.jsonl files",
+        help="Directory containing {edit_type}.jsonl files",
     )
     parser.add_argument(
         "--output-txt",

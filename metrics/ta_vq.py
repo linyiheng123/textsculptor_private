@@ -1,19 +1,35 @@
+import base64
+import importlib
+import json
+import random
 import re
+import time
 from typing import Any, Dict, List, Optional
 
-from core.models import EditBase
-from metrics.vqa import VQAScoreMetric
+openai = importlib.import_module("openai")
+
+from metrics.config import get_api_config, get_default_eval_model
 
 
-class VQAScoreMetricV2(VQAScoreMetric):
-    """V2 VQA metric with full-image text alignment.
+class TAVQMetric:
+    """TA/VQ metric with full-image text alignment.
 
     Compared with V1:
     - expected_target_words: model-inferred full-image expected text
     - observed_target_words: full-image observed text from edited image
     """
 
-    name = "vqa_score_v2"
+    name = "ta_vq_score"
+    supported_edit_types = ["replace", "remove", "add", "hybrid"]
+
+    def __init__(self, max_workers: int = 8):
+        self.max_workers = max_workers
+        self.api_name = get_default_eval_model()
+        config = get_api_config(self.api_name)
+        self.key_list = config["keys"]
+        self.azure_endpoint = config["azure_endpoint"]
+        self.api_version = config["api_version"]
+        self.model_name = config["model_name"]
 
     def build_system_prompt(self, edit_type: str = "replace") -> str:
         q1_definitions = {
@@ -32,11 +48,6 @@ class VQAScoreMetricV2(VQAScoreMetric):
 - Answer "Yes" only if the intended target text is removed or cleared at the correct target location.
 - Background / non-target text that should remain must keep its original position and layout, without noticeable shifting, drifting, reflow, or reordering.
 - Answer "No" if the wrong text/region is removed, the target location is not correctly edited, or if background / non-target text changes position noticeably.''',
-            "extract": '''location_correct (Yes/No):
-- This question is about text placement only.
-- Answer "Yes" only if the preserved target text remains in the correct place relative to the extracted result.
-- Background / non-target text that should remain must keep its original position and layout, without noticeable shifting, drifting, reflow, or reordering.
-- Answer "No" if the preserved target text is misplaced, if excessive unrelated text remains in a way that changes layout position, or if background / non-target text changes position noticeably.''',
             "hybrid": '''location_correct (Yes/No):
 - This question is about text placement only.
 - Answer "Yes" only if each instructed edit is applied at its intended target location.
@@ -47,7 +58,7 @@ class VQAScoreMetricV2(VQAScoreMetric):
         q1_def = q1_definitions.get(edit_type, q1_definitions["replace"])
 
         return rf"""
-You are a strict image editing quality judge for TEXT EDITING tasks in a VQA format.
+You are a strict image editing quality judge for TEXT EDITING tasks in a TA/VQ format.
 
 You will receive:
 - Original image (before edit)
@@ -61,7 +72,7 @@ Your job:
 4) Output ONLY valid JSON in the required schema. Do NOT output markdown. Do NOT include extra keys.
 
 ============================================================
-EXPECTED VS OBSERVED (V2)
+EXPECTED VS OBSERVED
 ============================================================
 
 - expected_target_words:
@@ -185,6 +196,127 @@ Do NOT include explanations outside JSON.
 
         return re.sub(r"[^a-zA-Z0-9]", "", w)
 
+    def _encode_image_to_base64(self, image_path: str) -> Optional[str]:
+        try:
+            with open(image_path, "rb") as image_file:
+                return base64.b64encode(image_file.read()).decode("utf-8")
+        except Exception as exc:
+            print(f"[Error] Encoding image {image_path}: {exc}")
+            return None
+
+    def _perform_gpt_judge(self, job: Dict[str, str], edit_type: str = "replace") -> Optional[Dict[str, Any]]:
+        orig_b64 = self._encode_image_to_base64(job["original_image_path"])
+        if not orig_b64:
+            return None
+
+        edited_b64 = self._encode_image_to_base64(job["edited_image_path"])
+        if not edited_b64:
+            return None
+
+        system_prompt = self.build_system_prompt(edit_type)
+        user_payload = [
+            {"type": "text", "text": f"Instruction: {job['instruction']}"},
+            {"type": "text", "text": "Image 1: ORIGINAL (before edit)"},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{orig_b64}"}},
+            {"type": "text", "text": "Image 2: EDITED (after edit)"},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{edited_b64}"}},
+            {"type": "text", "text": "Answer the questions and output JSON only."},
+        ]
+
+        max_retries = 8
+        for attempt in range(1, max_retries + 1):
+            api_key = random.choice(self.key_list)
+            client = openai.AzureOpenAI(
+                azure_endpoint=self.azure_endpoint,
+                api_version=self.api_version,
+                api_key=api_key,
+            )
+            try:
+                response = client.chat.completions.create(
+                    model=self.model_name,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_payload},
+                    ],
+                    temperature=0.0,
+                    max_tokens=1000,
+                    response_format={"type": "json_object"},
+                )
+                content = response.choices[0].message.content
+                return json.loads(content)
+            except Exception as exc:
+                error_text = str(exc)
+                is_rate_limit = "429" in error_text or "rate limit" in error_text.lower()
+                if is_rate_limit and attempt < max_retries:
+                    sleep_seconds = random.uniform(20.0, 40.0)
+                    print(
+                        f"[RateLimit] Retry {attempt}/{max_retries} "
+                        f"after {sleep_seconds:.1f}s: {job.get('filename', '')}"
+                    )
+                    time.sleep(sleep_seconds)
+                    continue
+                print(f"[API Error] {job.get('filename', '')}: {exc}")
+                return None
+
+        return None
+
+    def tokenize_words(self, s: str) -> List[str]:
+        if not isinstance(s, str):
+            return []
+        return [token for token in (x.strip() for x in s.strip().split()) if token]
+
+    def align_word_errors(self, expected: List[str], observed: List[str]) -> Dict[str, Any]:
+        exp = [self._normalize_word_token(w) for w in (expected or [])]
+        obs = [self._normalize_word_token(w) for w in (observed or [])]
+        exp = [w for w in exp if w]
+        obs = [w for w in obs if w]
+
+        n, m = len(exp), len(obs)
+        dp: List[List[tuple[int, int, int, int]]] = [[(0, 0, 0, 0) for _ in range(m + 1)] for _ in range(n + 1)]
+
+        for i in range(1, n + 1):
+            cost, subs, ins, dele = dp[i - 1][0]
+            dp[i][0] = (cost + 1, subs, ins, dele + 1)
+        for j in range(1, m + 1):
+            cost, subs, ins, dele = dp[0][j - 1]
+            dp[0][j] = (cost + 1, subs, ins + 1, dele)
+
+        def better(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+            return a if a < b else b
+
+        for i in range(1, n + 1):
+            for j in range(1, m + 1):
+                if exp[i - 1] == obs[j - 1]:
+                    prev = dp[i - 1][j - 1]
+                    cand_sub = (prev[0], prev[1], prev[2], prev[3])
+                else:
+                    prev = dp[i - 1][j - 1]
+                    cand_sub = (prev[0] + 1, prev[1] + 1, prev[2], prev[3])
+
+                prev = dp[i][j - 1]
+                cand_ins = (prev[0] + 1, prev[1], prev[2] + 1, prev[3])
+
+                prev = dp[i - 1][j]
+                cand_del = (prev[0] + 1, prev[1], prev[2], prev[3] + 1)
+
+                dp[i][j] = better(cand_sub, better(cand_ins, cand_del))
+
+        cost, subs, ins, dele = dp[n][m]
+        total_err = int(subs + ins + dele)
+        expected_len = max(1, n)
+        wer = total_err / expected_len
+
+        return {
+            "edit_distance": int(cost),
+            "misspelled_words": int(subs),
+            "extra_words": int(ins),
+            "missing_words": int(dele),
+            "total_word_errors": total_err,
+            "word_error_rate": float(wer),
+            "expected_word_count": int(n),
+            "observed_word_count": int(m),
+        }
+
     def _answer_to_binary_score(self, value: Any) -> float:
         if isinstance(value, str) and value.strip() == "Yes":
             return 1.0
@@ -194,11 +326,11 @@ Do NOT include explanations outside JSON.
         self,
         original_image_path: str,
         edited_image_path: str,
-        edit_data: EditBase,
+        edit_data: object,
     ) -> Dict[str, Any]:
         edit_type = getattr(edit_data, "edit_type", None)
         if edit_type not in self.supported_edit_types:
-            return {"error": f"Unsupported edit type for vqa_score_v2: {edit_type}"}
+            return {"error": f"Unsupported edit type for ta_vq_score: {edit_type}"}
 
         job = {
             "filename": getattr(edit_data, "image_filename", ""),
