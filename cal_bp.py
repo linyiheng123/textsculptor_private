@@ -6,44 +6,20 @@ import json
 import cv2
 import numpy as np
 import argparse
-import threading
 from typing import Any, Dict, Optional, List
 
 from paddleocr import PaddleOCR
 from skimage.metrics import structural_similarity
+from tqdm import tqdm
 
-# Add parent directory to path for imports
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from metrics.utils import ensure_dir, load_jsonl_lines
 
-# =============================================================================
-# Configuration
-# =============================================================================
 DILATION_KERNEL_SIZE = 10
 
-# Thread locks
-ocr_lock = threading.Lock()   # Protect PaddleOCR inference
-file_lock = threading.Lock()  # Protect file writes
-
-
-# =============================================================================
-# Helper Functions
-# =============================================================================
 
 def detect_text_regions_ocr(img: np.ndarray, ocr_engine: PaddleOCR) -> List[List[int]]:
-    """
-    Detect all text regions in an image using PaddleOCR.
-    
-    Args:
-        img: Image array (BGR)
-        ocr_engine: PaddleOCR instance
-    
-    Returns:
-        List of bounding boxes [x1, y1, x2, y2] for all detected text regions
-    """
     try:
-        # Run OCR (thread-safe)
-        with ocr_lock:
-            result = ocr_engine.ocr(img, cls=True)
+        result = ocr_engine.ocr(img, cls=True)
         
         if not result or not result[0]:
             return []
@@ -82,21 +58,8 @@ def calculate_background_metrics(
     img_edit: np.ndarray,
     ignore_bboxes: List[List[int]]
 ) -> tuple:
-    """
-    Calculate MSE, PSNR, SSIM on background (non-masked) regions.
-    
-    Args:
-        img_orig: Original image (BGR)
-        img_edit: Edited image (BGR)
-        ignore_bboxes: List of bboxes to mask out [x1, y1, x2, y2]
-    
-    Returns:
-        tuple: (metrics_dict, mask_ignore) or (None, mask_ignore) if failed
-    """
-    # Ensure size alignment
     h, w = img_orig.shape[:2]
 
-    # Create ignore mask
     mask_ignore = np.zeros((h, w), dtype=np.uint8)
     
     for bbox in ignore_bboxes:
@@ -106,20 +69,16 @@ def calculate_background_metrics(
             x2, y2 = min(w, x2), min(h, y2)
             cv2.rectangle(mask_ignore, (x1, y1), (x2, y2), 255, -1)
     
-    # Dilate mask
     kernel = np.ones((DILATION_KERNEL_SIZE, DILATION_KERNEL_SIZE), np.uint8)
     mask_ignore = cv2.dilate(mask_ignore, kernel, iterations=1)
-    
-    # Background mask
+
     background_mask = (mask_ignore == 0)
     
     if np.sum(background_mask) == 0:
         return None, mask_ignore
     
-    # Calculate metrics
     metrics = {}
-    
-    # MSE & PSNR
+
     img1 = img_orig.astype(np.float64)
     img2 = img_edit.astype(np.float64)
     diff = img1 - img2
@@ -130,12 +89,11 @@ def calculate_background_metrics(
         psnr_val = 100.0
     else:
         psnr_val = 20 * np.log10(255.0 / np.sqrt(mse_val))
-        psnr_val = min(psnr_val, 100.0)  # Cap at 100
+        psnr_val = min(psnr_val, 100.0)
     
     metrics["mse"] = float(mse_val)
     metrics["psnr"] = float(psnr_val)
     
-    # SSIM
     win_size = min(11, h, w)
     if win_size % 2 == 0:
         win_size -= 1
@@ -143,7 +101,7 @@ def calculate_background_metrics(
         win_size = 3
     
     try:
-        ssim_val, ssim_map = structural_similarity(
+        _, ssim_map = structural_similarity(
             img_orig, img_edit,
             win_size=win_size,
             channel_axis=2,
@@ -166,16 +124,6 @@ def visualize_and_save(
     metrics: Dict[str, float],
     save_path: str
 ):
-    """
-    Visualize original and edited images with mask overlay and save.
-    
-    Args:
-        img_orig: Original image (BGR)
-        img_edit: Edited image (BGR)
-        mask_ignore: Mask to overlay
-        metrics: Metrics dict with mse, psnr, ssim
-        save_path: Path to save visualization
-    """
     h, w = img_orig.shape[:2]
     if img_edit.shape[:2] != (h, w):
         img_edit = cv2.resize(img_edit, (w, h))
@@ -196,11 +144,9 @@ def visualize_and_save(
     img_orig_vis = apply_mask_overlay(img_orig, mask_ignore)
     img_edit_vis = apply_mask_overlay(img_edit, mask_ignore)
     
-    # Combine side by side
     spacer = np.zeros((h, 10, 3), dtype=np.uint8)
     combined = np.hstack([img_orig_vis, spacer, img_edit_vis])
-    
-    # Add header with metrics
+
     header_h = 60
     header = np.zeros((header_h, combined.shape[1], 3), dtype=np.uint8)
     final_img = np.vstack([header, combined])
@@ -239,7 +185,6 @@ def resolve_original_image_path(image_path: str, input_path: str, original_dir: 
 
 
 def get_existing_progress(details_path: str) -> set:
-    """Load already processed filenames from details JSONL file."""
     processed = set()
     if os.path.exists(details_path):
         try:
@@ -267,21 +212,6 @@ def evaluate_one(
     visualize: bool = False,
     vis_dir: Optional[str] = None
 ) -> Optional[Dict[str, Any]]:
-    """
-    Evaluate a single entry for background preservation using V2 logic (OCR-based).
-    
-    Args:
-        entry: Flat instruction entry
-        input_path: instruction JSONL path
-        edited_img_dir: Directory containing edited images
-        original_dir: Optional fallback directory for original images
-        ocr_engine: PaddleOCR instance
-        visualize: Whether to save visualization
-        vis_dir: Directory for visualization output
-    
-    Returns:
-        Dict with evaluation results or None if processing failed/skipped
-    """
     try:
         filename = entry.get('image_filename')
         original_path_raw = entry.get('image_path')
@@ -297,64 +227,48 @@ def evaluate_one(
         original_path = resolve_original_image_path(original_path_raw, input_path, original_dir)
         edited_path = os.path.join(edited_img_dir, filename)
 
-        # Check file existence
         if not original_path or not os.path.exists(original_path):
             return None
         if not os.path.exists(edited_path):
             return None
 
-        # Load images
         img_orig = cv2.imread(original_path)
         img_edit = cv2.imread(edited_path)
-    
 
         if img_orig is None or img_edit is None:
             return None
-        
-        # Ensure size alignment
+
         h, w = img_orig.shape[:2]
         if img_edit.shape[:2] != (h, w):
             print(f"[Warning] Size mismatch for {filename}: {img_edit.shape[:2]} != {img_orig.shape[:2]}")
             img_edit = cv2.resize(img_edit, (w, h))
 
-
-        
-        # For other types: detect text in both images using OCR
         bboxes_orig = detect_text_regions_ocr(img_orig, ocr_engine)
         bboxes_edit = detect_text_regions_ocr(img_edit, ocr_engine)
-        
-        # Combine all bboxes from both images
+
         all_bboxes = bboxes_orig + bboxes_edit
-        
-        # Calculate metrics
         metrics, mask_ignore = calculate_background_metrics(img_orig, img_edit, all_bboxes)
         
         if metrics is None:
             return None
-        
-        # Save visualization if requested
+
         if visualize and vis_dir:
             os.makedirs(vis_dir, exist_ok=True)
             vis_name = f"{os.path.splitext(filename)[0]}_bp_vis.jpg"
             save_path = os.path.join(vis_dir, vis_name)
             visualize_and_save(img_orig, img_edit, mask_ignore, metrics, save_path)
         
-        # Build result dict
-        result = {
+        return {
             'filename': filename,
             'edit_type': edit_type,
             'mse': metrics['mse'],
             'psnr': metrics['psnr'],
             'ssim': metrics['ssim'],
         }
-    
-        return result
         
     except Exception as e:
         filename = entry.get('image_filename', 'unknown')
         print(f"[Error] Processing {filename}: {e}")
-        import traceback
-        traceback.print_exc()
         return None
 
 
@@ -372,7 +286,6 @@ Examples:
         """
     )
     
-    # Required arguments
     parser.add_argument(
         "--input",
         required=True,
@@ -399,7 +312,6 @@ Examples:
         help="Optional fallback directory for original images"
     )
     
-    # Optional arguments
     parser.add_argument(
         "--visualize",
         action="store_true",
@@ -434,24 +346,10 @@ Examples:
         print(f"Error: Original image directory not found: {args.original_dir}")
         sys.exit(1)
 
-    # Initialize PaddleOCR
-    print("\nInitializing PaddleOCR...")
-    ocr_engine = PaddleOCR(
-        use_angle_cls=True,
-        lang="en",
-        show_log=False,
-    )
-    print("PaddleOCR loaded successfully")
-    
-    # Load existing progress
     processed_filenames = get_existing_progress(args.details)
-    
-    # Load input data
-    from metrics.utils import load_jsonl_lines
     all_entries = load_jsonl_lines(args.input)
     print(f"\nLoaded {len(all_entries)} entries from {args.input}")
-    
-    # Filter to samples that need processing
+
     entries_to_process = [
         entry for entry in all_entries
         if entry.get('image_filename') not in processed_filenames
@@ -464,18 +362,21 @@ Examples:
     
     if len(entries_to_process) == 0:
         print("[Done] All samples already processed!")
-        # Still calculate aggregate stats from existing details file
     else:
-        # Ensure output directories exist
-        from metrics.utils import ensure_dir
         ensure_dir(os.path.dirname(args.output))
         ensure_dir(os.path.dirname(args.details))
         
         if args.visualize:
             os.makedirs(args.vis_dir, exist_ok=True)
-        
-        # Process sequentially with progress bar
-        from tqdm import tqdm
+
+        print("\nInitializing PaddleOCR...")
+        ocr_engine = PaddleOCR(
+            use_angle_cls=True,
+            lang="en",
+            show_log=False,
+        )
+        print("PaddleOCR loaded successfully")
+
         success_count = 0
         
         for entry in tqdm(entries_to_process, desc="Evaluating"):
@@ -490,24 +391,20 @@ Examples:
                     args.vis_dir,
                 )
                 if result:
-                    # Write to details file (thread-safe)
-                    with file_lock:
-                        with open(args.details, 'a', encoding='utf-8') as f:
-                            f.write(json.dumps(result, ensure_ascii=False) + "\n")
+                    with open(args.details, 'a', encoding='utf-8') as f:
+                        f.write(json.dumps(result, ensure_ascii=False) + "\n")
                     success_count += 1
             except Exception as e:
                 print(f"\n[Error] {e}")
         
         print(f"\n[Done] Successfully processed {success_count} samples")
     
-    # Calculate aggregate metrics from details file
     print("\nCalculating aggregate statistics...")
     
     if not os.path.exists(args.details):
         print("[Warning] No details file found, cannot calculate aggregate stats")
         return
     
-    # Read all results from details file
     all_results = []
     with open(args.details, 'r', encoding='utf-8') as f:
         for line in f:
@@ -524,13 +421,11 @@ Examples:
         print("[Warning] No valid results in details file")
         return
     
-    # Calculate overall statistics
     total_mse = sum(r['mse'] for r in all_results)
     total_psnr = sum(r['psnr'] for r in all_results)
     total_ssim = sum(r['ssim'] for r in all_results)
     n_total = len(all_results)
     
-    # Group by edit_type
     by_type = {}
     for r in all_results:
         edit_type = r.get('edit_type', 'unknown')
@@ -538,7 +433,6 @@ Examples:
             by_type[edit_type] = []
         by_type[edit_type].append(r)
     
-    # Calculate per-edit-type stats
     edit_type_breakdown = {}
     for edit_type, samples in by_type.items():
         mse_vals = [s['mse'] for s in samples]
@@ -552,7 +446,6 @@ Examples:
             'avg_ssim': round(sum(ssim_vals) / len(ssim_vals), 4),
         }
     
-    # Build final output
     output_data = {
         'average_bp_score': round(total_ssim / n_total, 4),
         'avg_mse': round(total_mse / n_total, 4),
@@ -562,11 +455,9 @@ Examples:
         'edit_type_breakdown': edit_type_breakdown,
     }
     
-    # Write to output JSON file
     with open(args.output, 'w', encoding='utf-8') as f:
         json.dump(output_data, f, ensure_ascii=False, indent=2)
-    
-    # Print formatted console summary
+
     print(f"\n{'='*60}")
     print(f"Background Preservation Results")
     print(f"{'='*60}")

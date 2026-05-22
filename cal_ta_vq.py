@@ -5,9 +5,8 @@ import argparse
 import json
 import os
 import sys
-import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional, cast
 
 from tqdm import tqdm
@@ -20,7 +19,6 @@ class SimpleEditData:
     edit_type: str
     instruction: str
     expected_edit_word_count: int = 1
-    expected_ocr_sentences: list[str] = field(default_factory=list)
 
 
 def as_float(value: object, default: float = 0.0) -> float:
@@ -163,12 +161,7 @@ def process_single_entry(
             print(f"[Skip] Original image not found: {image_path_obj}")
             return None
 
-        calculate_fn = getattr(metric, "calculate", None)
-        if not callable(calculate_fn):
-            print("[Error] Metric does not provide calculate()")
-            return None
-
-        metric_result_obj = calculate_fn(
+        metric_result_obj = metric.calculate(
             original_image_path=original_image_path,
             edited_image_path=edited_image_path,
             edit_data=edit_data,
@@ -361,11 +354,10 @@ def main() -> None:
 
     metric = TAVQMetric(max_workers=max_workers)
 
-    write_lock = threading.Lock()
     if jobs:
         with open(details_path, "a", encoding="utf-8") as detail_file:
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                future_to_job = {
+                futures = [
                     executor.submit(
                         process_single_entry,
                         job,
@@ -373,12 +365,12 @@ def main() -> None:
                         edited_dir,
                         input_path,
                         original_dir,
-                    ): job
+                    )
                     for job in jobs
-                }
+                ]
 
                 for future in tqdm(
-                    as_completed(future_to_job),
+                    as_completed(futures),
                     total=len(jobs),
                     desc="Evaluating TA/VQ",
                 ):
@@ -386,9 +378,8 @@ def main() -> None:
                     if result is None:
                         continue
 
-                    with write_lock:
-                        _ = detail_file.write(json.dumps(result, ensure_ascii=False) + "\n")
-                        detail_file.flush()
+                    _ = detail_file.write(json.dumps(result, ensure_ascii=False) + "\n")
+                    detail_file.flush()
 
     all_results = load_detail_results(details_path)
     summary = aggregate_results(all_results)

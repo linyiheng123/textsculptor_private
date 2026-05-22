@@ -28,6 +28,14 @@ uv pip install -r requirements.txt
 
 To evaluate a model, generate edited images with your own pipeline and save them with the required filenames and directory layout below.
 
+Download TextSculpt-Bench from Hugging Face and place it under `benchmark/`:
+
+```bash
+huggingface-cli download dafbgd/TextSculpt-Bench \
+  --repo-type dataset \
+  --local-dir benchmark
+```
+
 ### Benchmark Inputs
 
 Instruction files are JSONL files under `benchmark/instructions/`:
@@ -93,16 +101,11 @@ Set the evaluation model configuration through environment variables before runn
 TA/VQ:
 
 ```bash
-export TEXTSCULPTOR_EVAL_MODEL=gpt-5.2
 export AZURE_OPENAI_ENDPOINT=https://your-azure-openai-endpoint
 export AZURE_OPENAI_API_VERSION=2024-02-01
-export AZURE_OPENAI_MODEL=your-deployment-name
-export AZURE_OPENAI_API_KEYS=key1,key2
+export AZURE_OPENAI_MODEL=gpt-5.2
+export AZURE_OPENAI_API_KEYS=key
 ```
-
-Model-specific variables are also supported. For `TEXTSCULPTOR_EVAL_MODEL=gpt-5.2`,
-use `TEXTSCULPTOR_GPT_5_2_AZURE_ENDPOINT`, `TEXTSCULPTOR_GPT_5_2_API_VERSION`,
-`TEXTSCULPTOR_GPT_5_2_MODEL_NAME`, and `TEXTSCULPTOR_GPT_5_2_API_KEYS`.
 
 Run TA/VQ and background-preservation evaluation for each edit type:
 

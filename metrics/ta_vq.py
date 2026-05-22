@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 
 openai = importlib.import_module("openai")
 
-from metrics.config import get_api_config, get_default_eval_model
+from metrics.config import get_api_config
 
 
 class TAVQMetric:
@@ -24,8 +24,7 @@ class TAVQMetric:
 
     def __init__(self, max_workers: int = 8):
         self.max_workers = max_workers
-        self.api_name = get_default_eval_model()
-        config = get_api_config(self.api_name)
+        config = get_api_config()
         self.key_list = config["keys"]
         self.azure_endpoint = config["azure_endpoint"]
         self.api_version = config["api_version"]
